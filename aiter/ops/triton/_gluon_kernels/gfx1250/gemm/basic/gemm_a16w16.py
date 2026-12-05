@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import triton.experimental.gluon.language as gl
@@ -28,6 +29,10 @@ _gemm_a16w16_compute_bound_repr = make_kernel_repr(
     "_gemm_a16w16_gfx1250_compute_bound_kernel",
     _GLUON_REPR_KEYS
     + ["REGISTER_STORE", "NUM_CTAS", "GROUP_SIZE_M", "B2B_WMMA", "SLICED_K"],
+)
+
+_gemm_a16w16_compute_bound_cluster_repr = make_kernel_repr(
+    "_gemm_a16w16_gfx1250_compute_bound_cluster_kernel", _GLUON_REPR_KEYS
 )
 
 
@@ -647,8 +652,29 @@ def _load_operand_b(
     return gl.amd.cdna4.async_copy.load_shared_relaxed(b, B_LAYOUT)
 
 
-@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
-def _gemm_a16w16_compute_bound_kernel(
+@gluon.jit
+def _tile_coords(
+    pid, M, N, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, GROUP_SIZE_M: gl.constexpr
+):
+    """Tile (pid_m, pid_n) of program pid: column-major, or grouped by GROUP_SIZE_M tile rows."""
+    num_pid_m = gl.cdiv(M, BLOCK_M)
+    if GROUP_SIZE_M == 0:
+        pid_m = pid % num_pid_m
+        pid_n = pid // num_pid_m
+    else:
+        num_pid_n = gl.cdiv(N, BLOCK_N)
+        group_size = GROUP_SIZE_M * num_pid_n
+        first_m = (pid // group_size) * GROUP_SIZE_M
+        group_m = min(num_pid_m - first_m, GROUP_SIZE_M)
+        pid_m = first_m + (pid % group_size) % group_m
+        pid_n = (pid % group_size) // group_m
+    return pid_m, pid_n
+
+
+@gluon.jit
+def _compute_bound_tile(
+    pid_m,
+    pid_n,
     a_ptr,
     b_ptr,
     c_ptr,
@@ -685,48 +711,7 @@ def _gemm_a16w16_compute_bound_kernel(
     REGISTER_STORE: gl.constexpr = 0,
     STORE_LAYOUT: gl.constexpr = None,
 ):
-    """Local-load pipelining across K-tiles.
-
-    Manually places load_shared_relaxed for tile i+1 *before* the wmma for
-    tile i so the hardware LDS unit and matrix unit can run in parallel.
-    LLVM fails to schedule this reordering on its own in the bandwidth_bound kernel.
-
-    Requires NUM_BUFFERS >= 2.  With NUM_BUFFERS == 2 the TDM must complete
-    fully before each ds_read batch (async_wait(0)), but the ds_read/wmma
-    overlap is still preserved.  NUM_BUFFERS >= 3 is recommended.
-
-    NUM_CTAS, GROUP_SIZE_M and B2B_WMMA work as in the bandwidth_bound kernel.
-    SHARED_LAYOUT_C is the LDS staging layout of C for the TDM store.
-
-    SLICED_K splits each BLOCK_K stage into num_warps K slices, one per wave, for the whole CTA
-    tile (layouts from create_sliced_k_layouts), so A and B are read from LDS once per CTA; the
-    slice partials are summed through LDS (RED_SMEM, RED_REG) after the K loop.
-    """
-    gl.static_assert(NUM_BUFFERS >= 2, "compute_bound kernel requires NUM_BUFFERS >= 2")
-    if B2B_WMMA:
-        # back-to-back WMMA issue: HW_REG_WAVE_SCHED_MODE bit 2
-        gl.inline_asm_elementwise(
-            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
-            constraints="=v",
-            args=[],
-            dtype=gl.int32,
-            is_pure=False,
-            pack=1,
-        )
-
-    pid = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(M, BLOCK_M)
-    if GROUP_SIZE_M == 0:
-        pid_m = pid % num_pid_m
-        pid_n = pid // num_pid_m
-    else:
-        num_pid_n = gl.cdiv(N, BLOCK_N)
-        group_size = GROUP_SIZE_M * num_pid_n
-        first_m = (pid // group_size) * GROUP_SIZE_M
-        group_m = min(num_pid_m - first_m, GROUP_SIZE_M)
-        pid_m = first_m + (pid % group_size) % group_m
-        pid_n = (pid % group_size) // group_m
-
+    """One BLOCK_M x BLOCK_N tile (pid_m, pid_n in units of the block) of the compute_bound kernel."""
     # Descriptors start at this block's (M, N) offset by biasing the base
     # pointer — subsequent async_loads use [0, 0] and step only along K.
     a_base = a_ptr + pid_m * BLOCK_M * stride_am
@@ -1153,7 +1138,617 @@ def _gemm_a16w16_compute_bound_kernel(
         gl.amd.gfx1250.tdm.async_wait(0)
 
 
+@gluon.jit(repr=_gemm_a16w16_compute_bound_repr)
+def _gemm_a16w16_compute_bound_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    LAYOUT: gl.constexpr,
+    SHARED_LAYOUT_A: gl.constexpr,
+    SHARED_LAYOUT_B: gl.constexpr,
+    WMMA_LAYOUT: gl.constexpr,
+    OPERAND_LAYOUT_A: gl.constexpr,
+    OPERAND_LAYOUT_B: gl.constexpr,
+    activation: gl.constexpr,
+    USE_ACTIVATION: gl.constexpr,
+    ADD_BIAS: gl.constexpr,
+    SHARED_LAYOUT_C: gl.constexpr,
+    NUM_CTAS: gl.constexpr = 1,
+    GROUP_SIZE_M: gl.constexpr = 0,
+    B2B_WMMA: gl.constexpr = 0,
+    SLICED_K: gl.constexpr = 0,
+    RED_SMEM: gl.constexpr = None,
+    RED_REG: gl.constexpr = None,
+    REGISTER_STORE: gl.constexpr = 0,
+    STORE_LAYOUT: gl.constexpr = None,
+    TAIL_SPLIT_M: gl.constexpr = 1,
+    TAIL_SPLIT_N: gl.constexpr = 1,
+    NUM_FULL=0,
+    SHARED_LAYOUT_A_TAIL: gl.constexpr = None,
+    SHARED_LAYOUT_B_TAIL: gl.constexpr = None,
+    SHARED_LAYOUT_C_TAIL: gl.constexpr = None,
+):
+    """Local-load pipelining across K-tiles.
+
+    Manually places load_shared_relaxed for tile i+1 *before* the wmma for
+    tile i so the hardware LDS unit and matrix unit can run in parallel.
+    LLVM fails to schedule this reordering on its own in the bandwidth_bound kernel.
+
+    Requires NUM_BUFFERS >= 2.  With NUM_BUFFERS == 2 the TDM must complete
+    fully before each ds_read batch (async_wait(0)), but the ds_read/wmma
+    overlap is still preserved.  NUM_BUFFERS >= 3 is recommended.
+
+    NUM_CTAS, GROUP_SIZE_M and B2B_WMMA work as in the bandwidth_bound kernel.
+    SHARED_LAYOUT_C is the LDS staging layout of C for the TDM store.
+
+    SLICED_K splits each BLOCK_K stage into num_warps K slices, one per wave, for the whole CTA
+    tile (layouts from create_sliced_k_layouts), so A and B are read from LDS once per CTA; the
+    slice partials are summed through LDS (RED_SMEM, RED_REG) after the K loop.
+
+    Split tail (TAIL_SPLIT_M x TAIL_SPLIT_N > 1): programs below NUM_FULL (a whole number of waves
+    of tiles) run BLOCK_M x BLOCK_N tiles; every later tile is split into TAIL_SPLIT_M x
+    TAIL_SPLIT_N sub-tiles, one per program, so the ragged last wave is spread over more CUs.
+    The sub-tiles use the *_TAIL shared layouts (the register layouts do not depend on the tile).
+    """
+    gl.static_assert(NUM_BUFFERS >= 2, "compute_bound kernel requires NUM_BUFFERS >= 2")
+    if B2B_WMMA:
+        # back-to-back WMMA issue: HW_REG_WAVE_SCHED_MODE bit 2
+        gl.inline_asm_elementwise(
+            "s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 2, 1), 1; v_mov_b32 $0, 0;",
+            constraints="=v",
+            args=[],
+            dtype=gl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    pid = gl.program_id(axis=0)
+    if (TAIL_SPLIT_M * TAIL_SPLIT_N == 1) or (pid < NUM_FULL):
+        pid_m, pid_n = _tile_coords(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
+        _compute_bound_tile(
+            pid_m,
+            pid_n,
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            bias_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            NUM_BUFFERS,
+            LAYOUT,
+            SHARED_LAYOUT_A,
+            SHARED_LAYOUT_B,
+            WMMA_LAYOUT,
+            OPERAND_LAYOUT_A,
+            OPERAND_LAYOUT_B,
+            activation,
+            USE_ACTIVATION,
+            ADD_BIAS,
+            SHARED_LAYOUT_C,
+            NUM_CTAS,
+            GROUP_SIZE_M,
+            B2B_WMMA,
+            SLICED_K,
+            RED_SMEM,
+            RED_REG,
+            REGISTER_STORE,
+            STORE_LAYOUT,
+        )
+    else:
+        SPLIT: gl.constexpr = TAIL_SPLIT_M * TAIL_SPLIT_N
+        SUB_M: gl.constexpr = BLOCK_M // TAIL_SPLIT_M
+        SUB_N: gl.constexpr = BLOCK_N // TAIL_SPLIT_N
+        q = pid - NUM_FULL
+        sub = q % SPLIT
+        pid_m, pid_n = _tile_coords(
+            NUM_FULL + q // SPLIT, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M
+        )
+        sub_m = pid_m * TAIL_SPLIT_M + sub % TAIL_SPLIT_M
+        sub_n = pid_n * TAIL_SPLIT_N + sub // TAIL_SPLIT_M
+        if (sub_m * SUB_M < M) & (sub_n * SUB_N < N):
+            _compute_bound_tile(
+                sub_m,
+                sub_n,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                bias_ptr,
+                M,
+                N,
+                K,
+                stride_am,
+                stride_ak,
+                stride_bk,
+                stride_bn,
+                stride_cm,
+                stride_cn,
+                SUB_M,
+                SUB_N,
+                BLOCK_K,
+                NUM_BUFFERS,
+                LAYOUT,
+                SHARED_LAYOUT_A_TAIL,
+                SHARED_LAYOUT_B_TAIL,
+                WMMA_LAYOUT,
+                OPERAND_LAYOUT_A,
+                OPERAND_LAYOUT_B,
+                activation,
+                USE_ACTIVATION,
+                ADD_BIAS,
+                SHARED_LAYOUT_C_TAIL,
+                NUM_CTAS,
+                GROUP_SIZE_M,
+                B2B_WMMA,
+                SLICED_K,
+                RED_SMEM,
+                RED_REG,
+                REGISTER_STORE,
+                STORE_LAYOUT,
+            )
+
+
+@functools.cache
+def create_cluster_layouts(
+    BLOCK_M, BLOCK_N, BLOCK_K, LAYOUT, num_warps, CLUSTER_M, CLUSTER_N, elem_bits=16
+):
+    """Layouts for the compute_bound_cluster kernel.
+
+    BLOCK_M x BLOCK_N is the tile of one CLUSTER_M x CLUSTER_N workgroup cluster. The
+    CGA bases split it across the CTAs and multicast each TDM load of A (B) to the
+    CTAs that share its rows. The WMMA layout is rank 3: wave w of a CTA computes K
+    slice w of every BLOCK_K stage for the whole CTA tile.
+    """
+    cta_m, cta_n = BLOCK_M // CLUSTER_M, BLOCK_N // CLUSTER_N
+    cga = make_cga_layout([CLUSTER_M, CLUSTER_N], [CLUSTER_M, CLUSTER_N], [0, 1])
+    # Rings padded per CTA row: K-contiguous rows by 8 elements, as in
+    # create_shared_layouts. M/N-contiguous rows get the same padding per element (at
+    # least one dword), so a config, which serves all four layouts, takes the same LDS
+    # in each. The CGA bases split the M (N) dim: dim 0 when K is contiguous, else dim 1.
+    k_pad = [[_pad_interval(BLOCK_K, elem_bits), 8]]
+
+    def mn_pad(extent):
+        interval = _pad_interval(extent, elem_bits)
+        return [[interval, max(32 // elem_bits, 8 * interval // k_pad[0][0])]]
+
+    if LAYOUT[0] == "T":
+        shared_a = gl.PaddedSharedLayout.with_identity_for(
+            k_pad, [BLOCK_M, BLOCK_K], [1, 0], [[m, 0] for m, _ in cga]
+        )
+    else:
+        shared_a = gl.PaddedSharedLayout.with_identity_for(
+            mn_pad(cta_m), [BLOCK_K, BLOCK_M], [1, 0], [[0, m] for m, _ in cga]
+        )
+    if LAYOUT[1] == "T":
+        shared_b = gl.PaddedSharedLayout.with_identity_for(
+            mn_pad(cta_n), [BLOCK_K, BLOCK_N], [1, 0], [[0, n] for _, n in cga]
+        )
+    else:
+        shared_b = gl.PaddedSharedLayout.with_identity_for(
+            k_pad, [BLOCK_N, BLOCK_K], [1, 0], [[n, 0] for _, n in cga]
+        )
+    cga_3d = [[0, m, n] for m, n in cga]
+    wmma_layout = gl.amd.AMDWMMALayout(
+        version=3,
+        transposed=True,
+        warp_bases=[[1 << i, 0, 0] for i in range(int(math.log2(num_warps)))],
+        reg_bases=[],
+        instr_shape=[16, 16, 32],
+        cga_layout=cga_3d,
+        rank=3,
+    )
+    operand_a = gl.DotOperandLayout(operand_index=0, parent=wmma_layout, k_width=8)
+    operand_b = gl.DotOperandLayout(operand_index=1, parent=wmma_layout, k_width=8)
+    # K-slice reduction: fp32 scratch with padded rows, read back with all slices of an
+    # output element in one thread.
+    red_smem = gl.PaddedSharedLayout.with_identity_for(
+        [[cta_n, 4]], [num_warps, BLOCK_M, BLOCK_N], [2, 1, 0], cga_3d
+    )
+    tn = min(32, cta_n // 4)
+    red_reg = gl.BlockedLayout(
+        [num_warps, 1, 4], [1, 32 // tn, tn], [1, num_warps, 1], [2, 1, 0], cga_3d
+    )
+    return shared_a, shared_b, wmma_layout, operand_a, operand_b, red_smem, red_reg
+
+
+@gluon.jit
+def _cluster_barrier():
+    if gl.num_ctas() > 1:
+        gl.amd.gfx1250.cluster.arrive()
+        gl.amd.gfx1250.cluster.wait()
+
+
+@gluon.jit
+def _cluster_issue_stage(
+    a_desc, b_desc, a_buffer, b_buffer, stage, LAYOUT: gl.constexpr, CLAMP: gl.constexpr
+):
+    """TDM loads of K stage `stage` into its ring slot, then step the descriptors.
+
+    add_offsets moves the tile but keeps the extents. CLAMP also shrinks the K extent,
+    so TDM zero-fills whatever lies past K in the stages that follow.
+    """
+    NUM_BUFFERS: gl.constexpr = a_buffer.shape[0]
+    gl.amd.gfx1250.tdm.async_load(a_desc, [0, 0], a_buffer.index(stage % NUM_BUFFERS))
+    gl.amd.gfx1250.tdm.async_load(b_desc, [0, 0], b_buffer.index(stage % NUM_BUFFERS))
+    if LAYOUT[0] == "T":
+        a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            a_desc, add_offsets=[0, a_buffer.shape[2]], clamp_bounds=CLAMP
+        )
+    else:
+        a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            a_desc, add_offsets=[a_buffer.shape[1], 0], clamp_bounds=CLAMP
+        )
+    if LAYOUT[1] == "N":
+        b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            b_desc, add_offsets=[0, b_buffer.shape[2]], clamp_bounds=CLAMP
+        )
+    else:
+        b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            b_desc, add_offsets=[b_buffer.shape[1], 0], clamp_bounds=CLAMP
+        )
+    return a_desc, b_desc
+
+
+@gluon.jit
+def _cluster_set_extents(a_desc, b_desc, m_rem, n_rem, k_rem, LAYOUT: gl.constexpr):
+    """Rewrite the descriptors' extents to the sizes left at their current position."""
+    if LAYOUT[0] == "T":
+        a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            a_desc, set_bounds=[m_rem, k_rem]
+        )
+    else:
+        a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            a_desc, set_bounds=[k_rem, m_rem]
+        )
+    if LAYOUT[1] == "N":
+        b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            b_desc, set_bounds=[n_rem, k_rem]
+        )
+    else:
+        b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            b_desc, set_bounds=[k_rem, n_rem]
+        )
+    return a_desc, b_desc
+
+
+@gluon.jit
+def _cluster_load_a(a_buffer, stage, LAYOUT: gl.constexpr, A_LAYOUT: gl.constexpr):
+    """LDS -> registers for A of K stage `stage`, viewed as KS = num_warps K slices
+    [KS, BLOCK_M, BLOCK_K / KS] so that wave w reads only slice w."""
+    KS: gl.constexpr = gl.num_warps()
+    a = a_buffer.index(stage % a_buffer.shape[0])
+    if LAYOUT[0] == "T":  # [BLOCK_M, BLOCK_K]
+        a = a.reshape([a.shape[0], KS, a.shape[1] // KS]).permute([1, 0, 2])
+    else:  # [BLOCK_K, BLOCK_M]
+        a = a.reshape([KS, a.shape[0] // KS, a.shape[1]]).permute([0, 2, 1])
+    return gl.amd.cdna4.async_copy.load_shared_relaxed(a, A_LAYOUT)
+
+
+@gluon.jit
+def _cluster_load_b(b_buffer, stage, LAYOUT: gl.constexpr, B_LAYOUT: gl.constexpr):
+    """LDS -> registers for B of K stage `stage`, viewed as [KS, BLOCK_K / KS, BLOCK_N]."""
+    KS: gl.constexpr = gl.num_warps()
+    b = b_buffer.index(stage % b_buffer.shape[0])
+    if LAYOUT[1] == "N":  # [BLOCK_N, BLOCK_K]
+        b = b.reshape([b.shape[0], KS, b.shape[1] // KS]).permute([1, 2, 0])
+    else:  # [BLOCK_K, BLOCK_N]
+        b = b.reshape([KS, b.shape[0] // KS, b.shape[1]])
+    return gl.amd.cdna4.async_copy.load_shared_relaxed(b, B_LAYOUT)
+
+
+@gluon.jit
+def _cluster_read_stages(
+    a_buffer,
+    b_buffer,
+    stage,
+    LAYOUT: gl.constexpr,
+    A_LAYOUT: gl.constexpr,
+    B_LAYOUT: gl.constexpr,
+):
+    """LDS -> registers for K stages `stage` and `stage + 1`."""
+    return (
+        _cluster_load_a(a_buffer, stage, LAYOUT, A_LAYOUT),
+        _cluster_load_b(b_buffer, stage, LAYOUT, B_LAYOUT),
+        _cluster_load_a(a_buffer, stage + 1, LAYOUT, A_LAYOUT),
+        _cluster_load_b(b_buffer, stage + 1, LAYOUT, B_LAYOUT),
+    )
+
+
+@gluon.jit
+def _cluster_two_stage_step(
+    a_desc,
+    b_desc,
+    a_buffer,
+    b_buffer,
+    x,
+    acc,
+    j,
+    LAYOUT: gl.constexpr,
+    CLAMP: gl.constexpr,
+):
+    """Main-loop step j; x holds the operands of K stages 2j and 2j+1.
+
+    Waits until stages 2j+2 and 2j+3 have landed in every CTA of the cluster, refills
+    the slots of stages 2j+PRO-NUM_BUFFERS and the next one with stages 2j+PRO and
+    2j+PRO+1 (every CTA has read those slots: the CTA barrier ahead of the cluster
+    barrier drains LDS reads), reads stages 2j+2 and 2j+3 into registers (returned)
+    and runs the WMMAs of x.
+    """
+    NUM_BUFFERS: gl.constexpr = a_buffer.shape[0]
+    PRO: gl.constexpr = NUM_BUFFERS - 2 + NUM_BUFFERS % 2
+    gl.amd.gfx1250.tdm.async_wait((PRO - 4) * 2)
+    _cluster_barrier()
+    stage = 2 * j + PRO
+    a_desc, b_desc = _cluster_issue_stage(
+        a_desc, b_desc, a_buffer, b_buffer, stage, LAYOUT, CLAMP
+    )
+    a_desc, b_desc = _cluster_issue_stage(
+        a_desc, b_desc, a_buffer, b_buffer, stage + 1, LAYOUT, CLAMP
+    )
+    y = _cluster_read_stages(
+        a_buffer, b_buffer, 2 * j + 2, LAYOUT, x[0].type.layout, x[1].type.layout
+    )
+    acc = gl.amd.gfx1250.wmma(x[0], x[1], acc)
+    acc = gl.amd.gfx1250.wmma(x[2], x[3], acc)
+    return a_desc, b_desc, y, acc
+
+
+@gluon.jit(repr=_gemm_a16w16_compute_bound_cluster_repr)
+def _gemm_a16w16_compute_bound_cluster_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    LAYOUT: gl.constexpr,
+    SHARED_LAYOUT_A: gl.constexpr,
+    SHARED_LAYOUT_B: gl.constexpr,
+    WMMA_LAYOUT: gl.constexpr,
+    OPERAND_LAYOUT_A: gl.constexpr,
+    OPERAND_LAYOUT_B: gl.constexpr,
+    activation: gl.constexpr,
+    USE_ACTIVATION: gl.constexpr,
+    ADD_BIAS: gl.constexpr,
+    RED_SMEM: gl.constexpr,
+    RED_REG: gl.constexpr,
+):
+    """compute_bound on a CLUSTER_M x CLUSTER_N workgroup cluster.
+
+    Layouts come from create_cluster_layouts; launch with num_ctas = CLUSTER_M *
+    CLUSTER_N. Differences from the compute_bound kernel:
+
+    * BLOCK_M x BLOCK_N is the tile of the whole cluster. Each CTA computes a
+      (BLOCK_M / CLUSTER_M) x (BLOCK_N / CLUSTER_N) part, and every TDM load of A (B)
+      is multicast to the CTAs that share it, which cuts L2 traffic.
+    * Sliced K: wave w computes K slice w of every stage for the whole CTA tile, so
+      A and B are read from LDS once per CTA. The slice partials are summed through
+      LDS at the end and C is stored from registers.
+    * Two K stages per TDM wait and cluster barrier; the main loop is unrolled by two
+      so the operand registers ping-pong (x, y) instead of being copied.
+    * Stages past K read zeros (the prologue and the last step set exact K extents),
+      so the stage count is padded to an even number of at least PRO and any K works.
+    """
+    # PRO stages are issued ahead of the main loop. Stages are consumed in pairs, so
+    # PRO is even (an even NUM_BUFFERS leaves a slot idle). Main-loop waits keep
+    # PRO - 4 stages in flight, so PRO >= 4.
+    PRO: gl.constexpr = NUM_BUFFERS - 2 + NUM_BUFFERS % 2
+    gl.static_assert(NUM_BUFFERS >= 5, "compute_bound_cluster needs NUM_BUFFERS >= 5")
+    KS: gl.constexpr = gl.num_warps()
+
+    pid = gl.program_id(axis=0)
+    num_pid_m = gl.cdiv(M, BLOCK_M)
+    pid_m = pid % num_pid_m
+    pid_n = pid // num_pid_m
+
+    # int64: the tile offsets pass 2**31 elements for large inputs.
+    a_base = a_ptr + (pid_m * BLOCK_M).to(gl.int64) * stride_am
+    b_base = b_ptr + (pid_n * BLOCK_N).to(gl.int64) * stride_bn
+    if LAYOUT[0] == "T":
+        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=a_base,
+            shape=(M - pid_m * BLOCK_M, K),
+            strides=(stride_am, stride_ak),
+            block_shape=(BLOCK_M, BLOCK_K),
+            layout=SHARED_LAYOUT_A,
+        )
+    else:
+        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=a_base,
+            shape=(K, M - pid_m * BLOCK_M),
+            strides=(stride_ak, stride_am),
+            block_shape=(BLOCK_K, BLOCK_M),
+            layout=SHARED_LAYOUT_A,
+        )
+    if LAYOUT[1] == "N":
+        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=b_base,
+            shape=(N - pid_n * BLOCK_N, K),
+            strides=(stride_bn, stride_bk),
+            block_shape=(BLOCK_N, BLOCK_K),
+            layout=SHARED_LAYOUT_B,
+        )
+    else:
+        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            base=b_base,
+            shape=(K, N - pid_n * BLOCK_N),
+            strides=(stride_bk, stride_bn),
+            block_shape=(BLOCK_K, BLOCK_N),
+            layout=SHARED_LAYOUT_B,
+        )
+    if LAYOUT[0] == "T":
+        a_buffer = gl.allocate_shared_memory(
+            a_ptr.type.element_ty,
+            shape=[NUM_BUFFERS, BLOCK_M, BLOCK_K],
+            layout=SHARED_LAYOUT_A,
+        )
+    else:
+        a_buffer = gl.allocate_shared_memory(
+            a_ptr.type.element_ty,
+            shape=[NUM_BUFFERS, BLOCK_K, BLOCK_M],
+            layout=SHARED_LAYOUT_A,
+        )
+    if LAYOUT[1] == "N":
+        b_buffer = gl.allocate_shared_memory(
+            b_ptr.type.element_ty,
+            shape=[NUM_BUFFERS, BLOCK_N, BLOCK_K],
+            layout=SHARED_LAYOUT_B,
+        )
+    else:
+        b_buffer = gl.allocate_shared_memory(
+            b_ptr.type.element_ty,
+            shape=[NUM_BUFFERS, BLOCK_K, BLOCK_N],
+            layout=SHARED_LAYOUT_B,
+        )
+
+    # Stages past K read zeros: run an even number of them (they go in pairs), at
+    # least PRO.
+    num_k_tiles = gl.cdiv(K, BLOCK_K)
+    num_stages = gl.maximum(num_k_tiles + num_k_tiles % 2, PRO)
+    num_steps = (num_stages - PRO) // 2
+
+    # Prologue: issue PRO stages with exact K extents, wait for stages 0 and 1 and
+    # read them.
+    for stage in gl.static_range(PRO):
+        a_desc, b_desc = _cluster_issue_stage(
+            a_desc, b_desc, a_buffer, b_buffer, stage, LAYOUT, True
+        )
+    gl.amd.gfx1250.tdm.async_wait((PRO - 2) * 2)
+    _cluster_barrier()
+    x = _cluster_read_stages(
+        a_buffer, b_buffer, 0, LAYOUT, OPERAND_LAYOUT_A, OPERAND_LAYOUT_B
+    )
+    acc = gl.zeros((KS, BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
+
+    # Main loop over pairs of K stages, unrolled by two. Only the last step's stages
+    # can reach past K, so the other steps leave the extents alone and the last step
+    # sets them. The last two steps are peeled as a pair to keep the x/y ping-pong.
+    m_rem = M - pid_m * BLOCK_M
+    n_rem = N - pid_n * BLOCK_N
+    k_rem = gl.maximum(K - (num_stages - 2) * BLOCK_K, 0)
+    if num_steps % 2 == 1:
+        if num_steps == 1:
+            a_desc, b_desc = _cluster_set_extents(
+                a_desc, b_desc, m_rem, n_rem, k_rem, LAYOUT
+            )
+            a_desc, b_desc, x, acc = _cluster_two_stage_step(
+                a_desc, b_desc, a_buffer, b_buffer, x, acc, 0, LAYOUT, True
+            )
+        else:
+            a_desc, b_desc, x, acc = _cluster_two_stage_step(
+                a_desc, b_desc, a_buffer, b_buffer, x, acc, 0, LAYOUT, False
+            )
+    for i in range(gl.maximum(num_steps // 2 - 1, 0)):
+        j = num_steps % 2 + 2 * i
+        a_desc, b_desc, y, acc = _cluster_two_stage_step(
+            a_desc, b_desc, a_buffer, b_buffer, x, acc, j, LAYOUT, False
+        )
+        a_desc, b_desc, x, acc = _cluster_two_stage_step(
+            a_desc, b_desc, a_buffer, b_buffer, y, acc, j + 1, LAYOUT, False
+        )
+    if num_steps >= 2:
+        a_desc, b_desc, y, acc = _cluster_two_stage_step(
+            a_desc, b_desc, a_buffer, b_buffer, x, acc, num_steps - 2, LAYOUT, False
+        )
+        a_desc, b_desc = _cluster_set_extents(
+            a_desc, b_desc, m_rem, n_rem, k_rem, LAYOUT
+        )
+        a_desc, b_desc, x, acc = _cluster_two_stage_step(
+            a_desc, b_desc, a_buffer, b_buffer, y, acc, num_steps - 1, LAYOUT, True
+        )
+
+    # Drain: the last PRO stages are issued and x holds the first two of them;
+    # consume the rest two at a time.
+    for q in gl.static_range(PRO // 2 - 1):
+        gl.amd.gfx1250.tdm.async_wait((PRO - 4 - 2 * q) * 2)
+        _cluster_barrier()
+        y = _cluster_read_stages(
+            a_buffer,
+            b_buffer,
+            2 * (num_steps + q + 1),
+            LAYOUT,
+            OPERAND_LAYOUT_A,
+            OPERAND_LAYOUT_B,
+        )
+        acc = gl.amd.gfx1250.wmma(x[0], x[1], acc)
+        acc = gl.amd.gfx1250.wmma(x[2], x[3], acc)
+        x = y
+    acc = gl.amd.gfx1250.wmma(x[0], x[1], acc)
+    acc = gl.amd.gfx1250.wmma(x[2], x[3], acc)
+
+    # Sum the K-slice partials through LDS; the rings are dead, so the scratch can
+    # take their space.
+    gl.barrier()
+    red = gl.allocate_shared_memory(gl.float32, [KS, BLOCK_M, BLOCK_N], RED_SMEM)
+    red.store(acc)
+    gl.barrier()
+    out = gl.sum(red.load(RED_REG), axis=0)
+
+    OUT_LAYOUT: gl.constexpr = gl.SliceLayout(0, RED_REG)
+    offs_m = pid_m * BLOCK_M + gl.arange(
+        0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT)
+    )
+    offs_n = pid_n * BLOCK_N + gl.arange(
+        0, BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT)
+    )
+    if ADD_BIAS:
+        bias_vals = gl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0)
+        out = out + bias_vals[None, :]
+    if USE_ACTIVATION:
+        out = activation(out)
+    # Offsets from c_ptr itself overflow int32 past 2**31 elements of C; rebase C to
+    # this tile in int64 instead.
+    c_base = (
+        c_ptr
+        + (pid_m * BLOCK_M).to(gl.int64) * stride_cm
+        + (pid_n * BLOCK_N).to(gl.int64) * stride_cn
+    )
+    offs_c = stride_cm * (offs_m[:, None] - pid_m * BLOCK_M) + stride_cn * (
+        offs_n[None, :] - pid_n * BLOCK_N
+    )
+    gl.store(
+        c_base + offs_c,
+        out.to(c_ptr.type.element_ty),
+        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    )
+
+
 _KERNEL_MAP = {
     "bandwidth_bound": _gemm_a16w16_bandwidth_bound_kernel,
     "compute_bound": _gemm_a16w16_compute_bound_kernel,
+    "compute_bound_cluster": _gemm_a16w16_compute_bound_cluster_kernel,
 }

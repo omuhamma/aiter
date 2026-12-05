@@ -12,6 +12,9 @@
         "GROUP_SIZE_M": 0,
         "B2B_WMMA": 0,
         "TDM_STORE": 0,
-        "SLICED_K": 0
+        "SLICED_K": 0,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
     }
 }
